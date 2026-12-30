@@ -105,8 +105,9 @@ pub(super) fn get_assembly_tree(
 
 /// Exporte les mises à plat des pièces de tôlerie vers le dossier `dxf auto` de l'assemblage.
 ///
-/// Chaque chemin de pièce fourni est exporté une seule fois. Les noms de fichiers DXF sont
-/// rendus uniques lorsque plusieurs pièces portent le même nom de fichier.
+/// Chaque chemin de pièce fourni est exporté une seule fois. Le nom de chaque fichier DXF
+/// commence par l'épaisseur de la tôle lue sur le document (« ep 4mm_tole 1.dxf ») lorsqu'elle
+/// est disponible, et les noms sont rendus uniques lorsque plusieurs pièces portent le même nom.
 ///
 /// # Errors
 /// Renvoie une erreur si le chemin de l'assemblage est invalide ou si le dossier de sortie ne
@@ -153,26 +154,7 @@ pub(super) fn export_sheet_metal_dxf(
     let mut failures = Vec::new();
 
     for part_path in sheet_metal_paths {
-        let stem = Path::new(part_path)
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or("piece");
-        let mut suffix = 1;
-        let file_name = loop {
-            let candidate = if suffix == 1 {
-                format!("{stem}.dxf")
-            } else {
-                format!("{stem}_{suffix}.dxf")
-            };
-            if used_names.insert(candidate.to_lowercase()) {
-                break candidate;
-            }
-            suffix += 1;
-        };
-        let output_path = output_directory.join(file_name);
-
-        match export_sheet_metal_part(sw_app, part_path, &output_path) {
+        match export_sheet_metal_part(sw_app, part_path, &output_directory, &mut used_names) {
             Ok(()) => exported_count += 1,
             Err(error) => failures.push(format!("{} : {error}", Path::new(part_path).display())),
         }
@@ -181,9 +163,14 @@ pub(super) fn export_sheet_metal_dxf(
     Ok((output_directory, exported_count, failures))
 }
 
-/// Ouvre ou réutilise une pièce, exporte sa mise à plat, puis ferme uniquement les documents
-/// qui ont été ouverts par cette opération.
-fn export_sheet_metal_part(sw_app: &IDispatch, part_path: &str, output_path: &Path) -> Result<()> {
+/// Ouvre ou réutilise une pièce, exporte sa mise à plat vers un nom de fichier préfixé par
+/// l'épaisseur de la tôle, puis ferme uniquement les documents ouverts par cette opération.
+fn export_sheet_metal_part(
+    sw_app: &IDispatch,
+    part_path: &str,
+    output_directory: &Path,
+    used_names: &mut HashSet<String>,
+) -> Result<()> {
     if document_type(part_path)? != 1 {
         return Err(Error::new(
             HRESULT(0x80070057_u32 as i32),
@@ -192,13 +179,66 @@ fn export_sheet_metal_part(sw_app: &IDispatch, part_path: &str, output_path: &Pa
     }
 
     let (document, opened_by_this_call) = open_or_reuse_document(sw_app, part_path, 1, 1)?;
-    let export_result = export_flat_pattern(&document, part_path, output_path);
+    let export_result =
+        export_named_flat_pattern(&document, part_path, output_directory, used_names);
     if !opened_by_this_call {
         return export_result;
     }
 
     let close_result = close_document(sw_app, &document, part_path);
     export_result.and_then(|()| close_result)
+}
+
+/// Nomme le DXF d'une pièce (épaisseur de la tôle en premier, nom rendu unique) puis exporte
+/// sa mise à plat.
+fn export_named_flat_pattern(
+    document: &IDispatch,
+    part_path: &str,
+    output_directory: &Path,
+    used_names: &mut HashSet<String>,
+) -> Result<()> {
+    let stem = Path::new(part_path)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("piece");
+    let base = dxf_base_name(stem, document_sheet_metal_thickness(document));
+    let mut suffix = 1;
+    let file_name = loop {
+        let candidate = if suffix == 1 {
+            format!("{base}.dxf")
+        } else {
+            format!("{base}_{suffix}.dxf")
+        };
+        if used_names.insert(candidate.to_lowercase()) {
+            break candidate;
+        }
+        suffix += 1;
+    };
+    let output_path = output_directory.join(file_name);
+    export_flat_pattern(document, part_path, &output_path)
+}
+
+/// Nom de base du DXF d'une pièce : l'épaisseur de la tôle en premier lorsqu'elle est connue
+/// (« ep 4mm_tole 1 »), sinon le nom du fichier seul.
+fn dxf_base_name(stem: &str, thickness_mm: Option<f64>) -> String {
+    match thickness_mm {
+        Some(thickness_mm) => format!("ep {}mm_{stem}", format_thickness_mm(thickness_mm)),
+        None => stem.to_owned(),
+    }
+}
+
+/// Formate une épaisseur en millimètres pour un nom de fichier : entier sans décimale,
+/// sinon avec virgule française et zéros finaux supprimés.
+fn format_thickness_mm(thickness_mm: f64) -> String {
+    if thickness_mm.fract() == 0.0 {
+        format!("{thickness_mm:.0}")
+    } else {
+        format!("{thickness_mm:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .replace('.', ",")
+    }
 }
 
 /// Demande à SolidWorks de générer un DXF contenant la géométrie plane et les lignes de pliage.
@@ -1189,8 +1229,16 @@ fn component_sheet_metal_thickness(component: &IDispatch) -> Option<u8> {
     let document_variant =
         invoke(component, "GetModelDoc2", DISPATCH_METHOD, &mut [], true).ok()?;
     let document = optional_dispatch_from_variant(&document_variant)?;
+    let thickness_mm = document_sheet_metal_thickness(&document)?;
+    let rounded = thickness_mm.round();
+    (rounded.is_finite() && (1.0..=u8::MAX as f64).contains(&rounded)).then_some(rounded as u8)
+}
+
+/// Épaisseur de la tôlerie en millimètres (non arrondie), lue sur la fonction
+/// « Sheet Metal » du document ouvert.
+fn document_sheet_metal_thickness(document: &IDispatch) -> Option<f64> {
     let mut feature_variant =
-        invoke(&document, "FirstFeature", DISPATCH_METHOD, &mut [], true).ok()?;
+        invoke(document, "FirstFeature", DISPATCH_METHOD, &mut [], true).ok()?;
     let mut feature = optional_dispatch_from_variant(&feature_variant)?;
 
     loop {
@@ -1210,11 +1258,9 @@ fn component_sheet_metal_thickness(component: &IDispatch) -> Option<u8> {
                         true,
                     ) {
                         if let Ok(thickness_meters) = f64_from_variant(&thickness_variant) {
-                            let thickness_mm = (thickness_meters * 1000.0).round();
-                            if thickness_mm.is_finite()
-                                && (1.0..=u8::MAX as f64).contains(&thickness_mm)
-                            {
-                                return Some(thickness_mm as u8);
+                            let thickness_mm = thickness_meters * 1000.0;
+                            if thickness_mm.is_finite() && thickness_mm > 0.0 {
+                                return Some(thickness_mm);
                             }
                         }
                     }
@@ -1413,7 +1459,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        accumulate_tree_quantities, paper_name_matches_format, AssemblyItemKind, AssemblyTreeNode,
+        accumulate_tree_quantities, dxf_base_name, format_thickness_mm, paper_name_matches_format,
+        AssemblyItemKind, AssemblyTreeNode,
     };
 
     #[test]
@@ -1456,5 +1503,19 @@ mod tests {
         assert_eq!(totals["c:/sub.sldasm"].quantity, 2);
         assert_eq!(totals["c:/part.sldprt"].quantity, 6);
         assert_eq!(totals["c:/part.sldprt"].thickness, Some(2));
+    }
+
+    #[test]
+    fn formats_thickness_for_dxf_file_names() {
+        assert_eq!(format_thickness_mm(4.0), "4");
+        assert_eq!(format_thickness_mm(2.5), "2,5");
+        assert_eq!(format_thickness_mm(2.75), "2,75");
+    }
+
+    #[test]
+    fn prefixes_dxf_base_name_with_the_thickness() {
+        assert_eq!(dxf_base_name("tole 1", Some(4.0)), "ep 4mm_tole 1");
+        assert_eq!(dxf_base_name("tole 1", Some(2.5)), "ep 2,5mm_tole 1");
+        assert_eq!(dxf_base_name("tole 1", None), "tole 1");
     }
 }
