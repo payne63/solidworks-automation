@@ -129,6 +129,7 @@ pub(super) fn export_sheet_metal_dxf(
     sw_app: &IDispatch,
     assembly_path: &str,
     sheet_metal_paths: &[String],
+    close_opened_documents: bool,
 ) -> Result<(PathBuf, usize, Vec<String>)> {
     if document_type(assembly_path)? != 2 {
         return Err(Error::new(
@@ -167,13 +168,40 @@ pub(super) fn export_sheet_metal_dxf(
     let mut failures = Vec::new();
 
     for part_path in unique_part_paths(sheet_metal_paths) {
-        match export_sheet_metal_part(sw_app, &part_path, &output_directory, &mut used_names) {
+        match export_sheet_metal_part(
+            sw_app,
+            &part_path,
+            &output_directory,
+            &mut used_names,
+            close_opened_documents,
+        ) {
             Ok(()) => exported_count += 1,
             Err(error) => failures.push(format!("{} : {error}", Path::new(&part_path).display())),
         }
     }
 
     Ok((output_directory, exported_count, failures))
+}
+
+/// Active un document ouvert via ActivateDoc3, comme open_file_and_activate mais sans
+/// prendre le focus de la fenêtre SolidWorks.
+fn activate_document(sw_app: &IDispatch, document: &IDispatch) -> Result<()> {
+    let title = invoke_string(document, "GetTitle", DISPATCH_METHOD, &mut [])?;
+    let mut errors = 0_i32;
+    let mut activate_arguments = [
+        byref_i32(&mut errors),
+        variant_i32(0),
+        variant_bool(false),
+        variant_bstr(&title),
+    ];
+    invoke(
+        sw_app,
+        "ActivateDoc3",
+        DISPATCH_METHOD,
+        &mut activate_arguments,
+        true,
+    )?;
+    Ok(())
 }
 
 /// Ouvre ou réutilise une pièce, exporte sa mise à plat vers un nom de fichier préfixé par
@@ -183,6 +211,7 @@ fn export_sheet_metal_part(
     part_path: &str,
     output_directory: &Path,
     used_names: &mut HashSet<String>,
+    close_opened_documents: bool,
 ) -> Result<()> {
     if document_type(part_path)? != 1 {
         return Err(Error::new(
@@ -192,13 +221,21 @@ fn export_sheet_metal_part(
     }
 
     let (document, opened_by_this_call) = open_or_reuse_document(sw_app, part_path, 1, 1)?;
+    // A silently opened document may not be active: sheet-metal flat-pattern
+    // export faults on automation-started instances unless the document is
+    // activated first. Best effort: the export below reports any real failure.
+    let _ = activate_document(sw_app, &document);
     let export_result =
         export_named_flat_pattern(&document, part_path, output_directory, used_names);
-    if !opened_by_this_call {
+    // In an instance started by this program, shutdown()'s ExitApp closes
+    // everything: closing each document here can fault the automation server
+    // (RPC_E_SERVERFAULT) once the export is done.
+    if !opened_by_this_call || !close_opened_documents {
         return export_result;
     }
 
-    let close_result = close_document(sw_app, &document, part_path);
+    let close_result = close_document(sw_app, &document, part_path)
+        .map_err(|error| Error::new(error.code(), format!("Fermeture du document : {error}").into()));
     export_result.and_then(|()| close_result)
 }
 
@@ -230,6 +267,7 @@ fn export_named_flat_pattern(
     };
     let output_path = output_directory.join(file_name);
     export_flat_pattern(document, part_path, &output_path)
+        .map_err(|error| Error::new(error.code(), format!("Export DXF : {error}").into()))
 }
 
 /// Nom de base du DXF d'une pièce : l'épaisseur de la tôle en premier lorsqu'elle est connue
@@ -255,8 +293,14 @@ fn format_thickness_mm(thickness_mm: f64) -> String {
 }
 
 /// Demande à SolidWorks de générer un DXF contenant la géométrie plane et les lignes de pliage.
+/// Demande à SolidWorks de générer un DXF contenant la géométrie plane et les lignes de pliage.
+///
+/// Tout fichier existant est d'abord supprimé : un fichier présent après l'appel a donc été
+/// écrit par cet export. Certains serveurs (instances démarrées par automation) lèvent
+/// RPC_E_SERVERFAULT après avoir écrit le fichier ; dans ce cas, le fichier fait foi.
 fn export_flat_pattern(document: &IDispatch, model_path: &str, output_path: &Path) -> Result<()> {
-    let output_path = output_path.to_string_lossy();
+    let _ = fs::remove_file(output_path);
+    let output_path_str = output_path.to_string_lossy();
     let mut arguments = [
         VARIANT::default(), // Views (inutilisé pour l'export de tôlerie)
         variant_i32(5),     // Géométrie de mise à plat + lignes de pliage
@@ -266,22 +310,40 @@ fn export_flat_pattern(document: &IDispatch, model_path: &str, output_path: &Pat
         variant_bool(true),
         variant_i32(1), // swExportToDWG_ExportSheetMetal
         variant_bstr(model_path),
-        variant_bstr(&output_path),
+        variant_bstr(&output_path_str),
     ];
-    let exported = invoke(
+    let export_result = invoke(
         document,
         "ExportToDWG2",
         DISPATCH_METHOD,
         &mut arguments,
         true,
-    )?;
-    if !bool_from_variant(&exported)? {
-        return Err(Error::new(
-            HRESULT(0x80004005_u32 as i32),
-            format!("SolidWorks a refusé l'export vers '{}'.", output_path).into(),
-        ));
+    )
+    .and_then(|exported| {
+        if bool_from_variant(&exported)? {
+            Ok(())
+        } else {
+            Err(Error::new(
+                HRESULT(0x80004005_u32 as i32),
+                format!("SolidWorks a refusé l'export vers '{}'.", output_path_str).into(),
+            ))
+        }
+    });
+
+    match export_result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let written = output_path
+                .metadata()
+                .map(|metadata| metadata.is_file() && metadata.len() > 0)
+                .unwrap_or(false);
+            if written {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
     }
-    Ok(())
 }
 
 /// Ouvre ou réutilise un fichier SolidWorks et lit ses propriétés personnalisées générales.
@@ -1033,7 +1095,7 @@ fn close_document(sw_app: &IDispatch, document: &IDispatch, file_path: &str) -> 
                 .to_owned()
         });
     let mut arguments = [variant_bstr(&title)];
-    invoke(sw_app, "CloseDoc", DISPATCH_METHOD, &mut arguments, false)?;
+    invoke(sw_app, "CloseDoc", DISPATCH_METHOD, &mut arguments, true)?;
     Ok(())
 }
 

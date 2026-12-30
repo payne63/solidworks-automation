@@ -213,8 +213,15 @@ impl SolidWorksApp {
         assembly_path: &str,
         sheet_metal_paths: &[String],
     ) -> Result<(std::path::PathBuf, usize, Vec<String>)> {
-        super::properties::export_sheet_metal_dxf(&self.dispatch, assembly_path, sheet_metal_paths)
-            .map_err(Error::from_windows)
+        // Documents opened in an instance this program started are left to
+        // shutdown()'s ExitApp instead of being closed one by one.
+        super::properties::export_sheet_metal_dxf(
+            &self.dispatch,
+            assembly_path,
+            sheet_metal_paths,
+            !self.started_by_program,
+        )
+        .map_err(Error::from_windows)
     }
 
     /// Ferme SolidWorks uniquement si [`connect`](Self::connect) l'a démarré.
