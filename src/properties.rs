@@ -105,13 +105,26 @@ pub(super) fn get_assembly_tree(
 
 /// Exporte les mises à plat des pièces de tôlerie vers le dossier `dxf auto` de l'assemblage.
 ///
-/// Chaque chemin de pièce fourni est exporté une seule fois. Le nom de chaque fichier DXF
-/// commence par l'épaisseur de la tôle lue sur le document (« ep 4mm_tole 1.dxf ») lorsqu'elle
-/// est disponible, et les noms sont rendus uniques lorsque plusieurs pièces portent le même nom.
+/// Chaque pièce n'est exportée qu'une seule fois : les chemins dupliqués (même fichier
+/// référencé plusieurs fois, comparaison insensible à la casse) sont ignorés. Le nom de chaque
+/// fichier DXF commence par l'épaisseur de la tôle lue sur le document (« ep 4mm_tole 1.dxf »)
+/// lorsqu'elle est disponible, et les noms sont rendus uniques lorsque plusieurs pièces
+/// portent le même nom.
 ///
 /// # Errors
 /// Renvoie une erreur si le chemin de l'assemblage est invalide ou si le dossier de sortie ne
 /// peut pas être créé. Les erreurs propres à une pièce sont retournées dans la liste de résultats.
+/// Déduplique les chemins de pièces en préservant l'ordre, comparaison insensible à la
+/// casse : une même pièce référencée plusieurs fois ne produit qu'un seul DXF.
+fn unique_part_paths(paths: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    paths
+        .iter()
+        .filter(|path| seen.insert(path.to_lowercase()))
+        .cloned()
+        .collect()
+}
+
 pub(super) fn export_sheet_metal_dxf(
     sw_app: &IDispatch,
     assembly_path: &str,
@@ -153,10 +166,10 @@ pub(super) fn export_sheet_metal_dxf(
     let mut exported_count = 0;
     let mut failures = Vec::new();
 
-    for part_path in sheet_metal_paths {
-        match export_sheet_metal_part(sw_app, part_path, &output_directory, &mut used_names) {
+    for part_path in unique_part_paths(sheet_metal_paths) {
+        match export_sheet_metal_part(sw_app, &part_path, &output_directory, &mut used_names) {
             Ok(()) => exported_count += 1,
-            Err(error) => failures.push(format!("{} : {error}", Path::new(part_path).display())),
+            Err(error) => failures.push(format!("{} : {error}", Path::new(&part_path).display())),
         }
     }
 
@@ -1460,7 +1473,7 @@ mod tests {
 
     use super::{
         accumulate_tree_quantities, dxf_base_name, format_thickness_mm, paper_name_matches_format,
-        AssemblyItemKind, AssemblyTreeNode,
+        unique_part_paths, AssemblyItemKind, AssemblyTreeNode,
     };
 
     #[test]
@@ -1517,5 +1530,21 @@ mod tests {
         assert_eq!(dxf_base_name("tole 1", Some(4.0)), "ep 4mm_tole 1");
         assert_eq!(dxf_base_name("tole 1", Some(2.5)), "ep 2,5mm_tole 1");
         assert_eq!(dxf_base_name("tole 1", None), "tole 1");
+    }
+
+    #[test]
+    fn exports_each_part_only_once() {
+        let paths = vec![
+            "C:/SW/tole.SLDPRT".to_owned(),
+            "C:/SW/poutre.SLDPRT".to_owned(),
+            "c:/sw/TOLE.sldprt".to_owned(),
+        ];
+        assert_eq!(
+            unique_part_paths(&paths),
+            vec![
+                "C:/SW/tole.SLDPRT".to_owned(),
+                "C:/SW/poutre.SLDPRT".to_owned()
+            ]
+        );
     }
 }
